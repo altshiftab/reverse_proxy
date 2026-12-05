@@ -31,9 +31,11 @@ guard-release-versions:
 	test_versions=$$(printf '%s\n' "$$modules" | grep -E '^github\.com/(Motmedel|altshiftab|vphpersson|intilgroup)/[^ ]* v[^ ]*[0-9]{14}-[0-9a-f]{12}$$' || true) && \
 	if [ -n "$$test_versions" ]; then printf '[deploy] Built from test versions of my modules; release them first:\n%s\n' "$$test_versions" >&2; exit 1; fi
 
+# registry.home.arpa only serves pulls. registry-push (~/.local/bin) pushes to the registry host's
+# loopback port through an SSH tunnel.
 publish: guard-release-versions image
 	podman tag $(IMAGE) $(REGISTRY)/$(IMAGE)
-	podman push $(REGISTRY)/$(IMAGE)
+	registry-push $(REGISTRY)/$(IMAGE)
 
 clean:
 	rm -f $(BINARY)
