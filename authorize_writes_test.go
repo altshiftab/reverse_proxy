@@ -17,6 +17,36 @@ func clientState(commonName string) *tls.ConnectionState {
 	}
 }
 
+// serveThrough sends a registry upload request through the handler wrap builds
+// around a stand-in upstream, and reports whether it reached the upstream and
+// the status the client got.
+func serveThrough(
+	t *testing.T,
+	wrap func(http.Handler) http.Handler,
+	method string,
+	header http.Header,
+	connectionState *tls.ConnectionState,
+) (bool, int) {
+	t.Helper()
+
+	var forwarded bool
+	next := http.HandlerFunc(func(responseWriter http.ResponseWriter, _ *http.Request) {
+		forwarded = true
+		responseWriter.WriteHeader(http.StatusOK)
+	})
+
+	request := httptest.NewRequestWithContext(t.Context(), method, "/v2/thing/blobs/uploads/", nil)
+	for name, values := range header {
+		request.Header[name] = values
+	}
+	request.TLS = connectionState
+
+	recorder := httptest.NewRecorder()
+	wrap(next).ServeHTTP(recorder, request)
+
+	return forwarded, recorder.Code
+}
+
 func TestAuthorizeWrites(t *testing.T) {
 	t.Parallel()
 
@@ -175,32 +205,20 @@ func TestAuthorizeWrites(t *testing.T) {
 		t.Run(testCase.name, func(t *testing.T) {
 			t.Parallel()
 
-			var forwarded bool
-			next := http.HandlerFunc(func(responseWriter http.ResponseWriter, _ *http.Request) {
-				forwarded = true
-				responseWriter.WriteHeader(http.StatusOK)
-			})
-
-			request := httptest.NewRequestWithContext(
-				t.Context(),
+			forwarded, statusCode := serveThrough(
+				t,
+				func(next http.Handler) http.Handler { return authorizeWrites(next, testCase.allowedCommonNames) },
 				testCase.method,
-				"/v2/thing/blobs/uploads/",
-				nil,
+				testCase.header,
+				testCase.connectionState,
 			)
-			for name, values := range testCase.header {
-				request.Header[name] = values
-			}
-			request.TLS = testCase.connectionState
-
-			recorder := httptest.NewRecorder()
-			authorizeWrites(next, testCase.allowedCommonNames).ServeHTTP(recorder, request)
 
 			if forwarded != testCase.expectedForwarded {
 				t.Errorf("%s: forwarded = %v, want %v", testCase.name, forwarded, testCase.expectedForwarded)
 			}
 
-			if recorder.Code != testCase.expectedStatusCode {
-				t.Errorf("%s: status = %d, want %d", testCase.name, recorder.Code, testCase.expectedStatusCode)
+			if statusCode != testCase.expectedStatusCode {
+				t.Errorf("%s: status = %d, want %d", testCase.name, statusCode, testCase.expectedStatusCode)
 			}
 		})
 	}
@@ -293,6 +311,151 @@ func TestAuthorizeClients(t *testing.T) {
 
 			if recorder.Code != testCase.expectedStatusCode {
 				t.Errorf("%s: status = %d, want %d", testCase.name, recorder.Code, testCase.expectedStatusCode)
+			}
+		})
+	}
+}
+
+// TestAuthorizeHost checks the rules each vhost configuration is wired with,
+// where an empty write list and a read-only vhost must not be confused.
+func TestAuthorizeHost(t *testing.T) {
+	t.Parallel()
+
+	readOnly := &UpstreamConfiguration{UseClientAuthentication: true, ReadOnly: true}
+	readOnlyForGlory := &UpstreamConfiguration{
+		UseClientAuthentication: true,
+		ReadOnly:                true,
+		ClientCommonNames:       []string{"glory_registry"},
+	}
+	writers := &UpstreamConfiguration{UseClientAuthentication: true, WriteCommonNames: []string{"capa_registry"}}
+
+	testCases := []struct {
+		name                  string
+		upstreamConfiguration *UpstreamConfiguration
+		method                string
+		header                http.Header
+		connectionState       *tls.ConnectionState
+		expectedForwarded     bool
+		expectedStatusCode    int
+	}{
+		{
+			name:                  "read-only vhost serves a pull",
+			upstreamConfiguration: readOnly,
+			method:                http.MethodGet,
+			connectionState:       clientState("glory_registry"),
+			expectedForwarded:     true,
+			expectedStatusCode:    http.StatusOK,
+		},
+		{
+			name:                  "read-only vhost serves a head",
+			upstreamConfiguration: readOnly,
+			method:                http.MethodHead,
+			connectionState:       clientState("glory_registry"),
+			expectedForwarded:     true,
+			expectedStatusCode:    http.StatusOK,
+		},
+		{
+			name:                  "read-only vhost refuses a push start",
+			upstreamConfiguration: readOnly,
+			method:                http.MethodPost,
+			connectionState:       clientState("capa_registry"),
+			expectedForwarded:     false,
+			expectedStatusCode:    http.StatusForbidden,
+		},
+		{
+			name:                  "read-only vhost refuses a put",
+			upstreamConfiguration: readOnly,
+			method:                http.MethodPut,
+			connectionState:       clientState("glory_registry"),
+			expectedForwarded:     false,
+			expectedStatusCode:    http.StatusForbidden,
+		},
+		{
+			name:                  "read-only vhost refuses an upgrade",
+			upstreamConfiguration: readOnly,
+			method:                http.MethodGet,
+			header:                http.Header{"Connection": []string{"Upgrade"}, "Upgrade": []string{"websocket"}},
+			connectionState:       clientState("glory_registry"),
+			expectedForwarded:     false,
+			expectedStatusCode:    http.StatusForbidden,
+		},
+		{
+			name:                  "read-only vhost for one client serves it",
+			upstreamConfiguration: readOnlyForGlory,
+			method:                http.MethodGet,
+			connectionState:       clientState("glory_registry"),
+			expectedForwarded:     true,
+			expectedStatusCode:    http.StatusOK,
+		},
+		{
+			name:                  "read-only vhost for one client refuses another a read",
+			upstreamConfiguration: readOnlyForGlory,
+			method:                http.MethodGet,
+			connectionState:       clientState("capa_registry"),
+			expectedForwarded:     false,
+			expectedStatusCode:    http.StatusForbidden,
+		},
+		{
+			name:                  "read-only vhost for one client refuses it a write",
+			upstreamConfiguration: readOnlyForGlory,
+			method:                http.MethodPatch,
+			connectionState:       clientState("glory_registry"),
+			expectedForwarded:     false,
+			expectedStatusCode:    http.StatusForbidden,
+		},
+		{
+			name:                  "named writer writes",
+			upstreamConfiguration: writers,
+			method:                http.MethodPut,
+			connectionState:       clientState("capa_registry"),
+			expectedForwarded:     true,
+			expectedStatusCode:    http.StatusOK,
+		},
+		{
+			name:                  "unnamed client is refused a write",
+			upstreamConfiguration: writers,
+			method:                http.MethodPut,
+			connectionState:       clientState("glory_registry"),
+			expectedForwarded:     false,
+			expectedStatusCode:    http.StatusForbidden,
+		},
+		{
+			// Empty means no write rule, which is why ReadOnly exists.
+			name:                  "no rules pass a write",
+			upstreamConfiguration: &UpstreamConfiguration{UseClientAuthentication: true},
+			method:                http.MethodPut,
+			connectionState:       clientState("glory_registry"),
+			expectedForwarded:     true,
+			expectedStatusCode:    http.StatusOK,
+		},
+		{
+			name:                  "no configuration refuses",
+			upstreamConfiguration: nil,
+			method:                http.MethodGet,
+			connectionState:       clientState("capa_registry"),
+			expectedForwarded:     false,
+			expectedStatusCode:    http.StatusForbidden,
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			forwarded, statusCode := serveThrough(
+				t,
+				func(next http.Handler) http.Handler { return authorizeHost(next, testCase.upstreamConfiguration) },
+				testCase.method,
+				testCase.header,
+				testCase.connectionState,
+			)
+
+			if forwarded != testCase.expectedForwarded {
+				t.Errorf("%s: forwarded = %v, want %v", testCase.name, forwarded, testCase.expectedForwarded)
+			}
+
+			if statusCode != testCase.expectedStatusCode {
+				t.Errorf("%s: status = %d, want %d", testCase.name, statusCode, testCase.expectedStatusCode)
 			}
 		})
 	}

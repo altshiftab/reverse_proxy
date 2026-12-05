@@ -535,6 +535,7 @@ func TestDecodeUpstreamConfigurations(t *testing.T) {
 		"stream-request-body.example": {"url": "http://stream-request-body:8080", "use_client_authentication": true, "client_ca_file_path": "/config/ca.pem", "stream_request_body": true},
 		"write-common-names.example": {"url": "http://write-common-names:8080", "use_client_authentication": true, "client_ca_file_path": "/config/ca.pem", "write_common_names": ["capa_registry"]},
 		"client-common-names.example": {"url": "http://client-common-names:8080", "use_client_authentication": true, "client_ca_file_path": "/config/ca.pem", "client_common_names": ["capa_browser"]},
+		"read-only.example": {"url": "http://read-only:8080", "use_client_authentication": true, "client_ca_file_path": "/config/ca.pem", "read_only": true, "client_common_names": ["glory_registry"]},
 		"redirect.example": {"url": "https://elsewhere.example", "redirect": true}
 	}`
 
@@ -574,6 +575,11 @@ func TestDecodeUpstreamConfigurations(t *testing.T) {
 			name:     "client common names",
 			host:     "client-common-names.example",
 			expected: &UpstreamConfiguration{Url: "http://client-common-names:8080", UseClientAuthentication: true, ClientCaFilePath: "/config/ca.pem", ClientCommonNames: []string{"capa_browser"}},
+		},
+		{
+			name:     "read only",
+			host:     "read-only.example",
+			expected: &UpstreamConfiguration{Url: "http://read-only:8080", UseClientAuthentication: true, ClientCaFilePath: "/config/ca.pem", ReadOnly: true, ClientCommonNames: []string{"glory_registry"}},
 		},
 		{
 			name:     "redirect",

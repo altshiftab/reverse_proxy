@@ -75,6 +75,11 @@ type UpstreamConfiguration struct {
 	// UseClientAuthentication, and is meaningless on a Redirect vhost; both are
 	// startup failures. See authorizeWrites.
 	WriteCommonNames []string `json:"write_common_names,omitzero"`
+	// ReadOnly refuses every state-changing request, whoever makes it: the rule
+	// an empty WriteCommonNames cannot state, since empty there means no
+	// restriction. It contradicts WriteCommonNames and Redirect; both are
+	// startup failures.
+	ReadOnly bool `json:"read_only,omitzero"`
 	// ClientCommonNames restricts *every* request to the client certificates
 	// bearing these common names, whatever the method. Empty means no
 	// restriction beyond the certificate authority itself.
@@ -242,6 +247,33 @@ func authorizeWrites(handler http.Handler, allowedCommonNames []string) http.Han
 
 		handler.ServeHTTP(responseWriter, request)
 	})
+}
+
+// authorizeHost wraps a vhost's handler in the authorization rules its
+// configuration names. An empty WriteCommonNames means no write rule here, not
+// one that admits nobody; ReadOnly is the rule that admits nobody. Without a
+// configuration it refuses everything, as permittedCommonName does.
+func authorizeHost(handler http.Handler, upstreamConfiguration *UpstreamConfiguration) http.Handler {
+	if upstreamConfiguration == nil {
+		return http.HandlerFunc(func(responseWriter http.ResponseWriter, _ *http.Request) {
+			responseWriter.WriteHeader(http.StatusForbidden)
+		})
+	}
+
+	switch {
+	case upstreamConfiguration.ReadOnly:
+		handler = authorizeWrites(handler, nil)
+	case len(upstreamConfiguration.WriteCommonNames) != 0:
+		handler = authorizeWrites(handler, upstreamConfiguration.WriteCommonNames)
+	}
+
+	// Outermost, so a client excluded from the vhost entirely is refused
+	// before any narrower rule is consulted.
+	if len(upstreamConfiguration.ClientCommonNames) != 0 {
+		handler = authorizeClients(handler, upstreamConfiguration.ClientCommonNames)
+	}
+
+	return handler
 }
 
 // forwardedValue renders an RFC 7239 parameter value: as it is when it is a
@@ -825,6 +857,28 @@ func main() {
 			}
 		}
 
+		if upstreamConfiguration.ReadOnly {
+			if len(upstreamConfiguration.WriteCommonNames) != 0 {
+				logFatal(
+					"Write common names on a read-only vhost.",
+					altshiftErrors.NewWithTrace(
+						fmt.Errorf("%w: write_common_names contradicts read_only", altshiftErrors.ErrValidationError),
+					),
+					host,
+				)
+			}
+
+			if upstreamConfiguration.Redirect {
+				logFatal(
+					"Read-only on a redirect.",
+					altshiftErrors.NewWithTrace(
+						fmt.Errorf("%w: read_only is meaningless with redirect", altshiftErrors.ErrValidationError),
+					),
+					host,
+				)
+			}
+		}
+
 		if len(upstreamConfiguration.WriteCommonNames) != 0 {
 			// Refusing at startup rather than serving a rule that cannot bind:
 			// without client authentication there is no verified name to match,
@@ -899,18 +953,7 @@ func main() {
 				w.WriteHeader(http.StatusBadGateway)
 			}
 
-			var hostHandler http.Handler = proxy
-			if len(upstreamConfiguration.WriteCommonNames) != 0 {
-				hostHandler = authorizeWrites(hostHandler, upstreamConfiguration.WriteCommonNames)
-			}
-
-			// Outermost, so a client excluded from the vhost entirely is refused
-			// before any narrower rule is consulted.
-			if len(upstreamConfiguration.ClientCommonNames) != 0 {
-				hostHandler = authorizeClients(hostHandler, upstreamConfiguration.ClientCommonNames)
-			}
-
-			specification = &altshiftMux.VhostMuxSpecification{Mux: hostHandler}
+			specification = &altshiftMux.VhostMuxSpecification{Mux: authorizeHost(proxy, upstreamConfiguration)}
 		}
 
 		hostToSpecification[host] = specification
