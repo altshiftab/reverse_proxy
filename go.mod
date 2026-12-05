@@ -2,4 +2,4 @@ module github.com/altshiftab/reverse_proxy
 
 go 1.27
 
-require github.com/altshiftab/utils_go v1.131.1
+require github.com/altshiftab/utils_go v1.147.0
