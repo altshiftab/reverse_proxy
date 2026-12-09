@@ -15,6 +15,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -29,10 +30,12 @@ import (
 	altshiftMux "github.com/altshiftab/utils_go/pkg/http/mux"
 	altshiftForwardedHeaders "github.com/altshiftab/utils_go/pkg/http/mux/types/forwarded_headers"
 	"github.com/altshiftab/utils_go/pkg/http/types/http_context_extractor"
+	"github.com/altshiftab/utils_go/pkg/http/types/http_context_extractor/http_context_extractor_config"
 	altshiftLog "github.com/altshiftab/utils_go/pkg/log"
 	altshiftContextLogger "github.com/altshiftab/utils_go/pkg/log/context_logger"
 	altshiftEntrySizeGuard "github.com/altshiftab/utils_go/pkg/log/entry_size_guard"
 	altshiftErrorLogger "github.com/altshiftab/utils_go/pkg/log/error_logger"
+	"github.com/altshiftab/utils_go/pkg/schema"
 	schemaLog "github.com/altshiftab/utils_go/pkg/schema/log"
 )
 
@@ -90,6 +93,43 @@ type UpstreamConfiguration struct {
 	// be broken by it and still readable by everyone else. Same requirements as
 	// WriteCommonNames. See authorizeClients.
 	ClientCommonNames []string `json:"client_common_names,omitzero"`
+	// MaskedUrlPaths are regular expressions over the paths of this vhost's
+	// requests, as they are written, percent-encoded: what one matches, or its
+	// first group where it has one, is masked wherever the log carries the
+	// request's URL -- the URL itself, the error an upstream's failure is
+	// logged with, the URLs the headers carry. For a path that names what is
+	// not for the log: a map tile's z/x/y says where its viewer looked. One
+	// that does not compile is a startup failure.
+	MaskedUrlPaths []string `json:"masked_url_paths,omitzero"`
+}
+
+// maskedUrlPaths compiles the vhosts' path masks for the log's extractor, each
+// scoped to its own vhost's domain.
+func maskedUrlPaths(
+	hostToUpstreamConfiguration map[string]*UpstreamConfiguration,
+) ([]*http_context_extractor_config.MaskedUrlPath, error) {
+	var masks []*http_context_extractor_config.MaskedUrlPath
+	for host, upstreamConfiguration := range hostToUpstreamConfiguration {
+		if upstreamConfiguration == nil {
+			continue
+		}
+		for _, expression := range upstreamConfiguration.MaskedUrlPaths {
+			pattern, err := regexp.Compile(expression)
+			if err != nil {
+				return nil, altshiftErrors.NewWithTrace(
+					fmt.Errorf("%w: masked_url_paths: regexp compile: %w", altshiftErrors.ErrValidationError, err),
+					host,
+					expression,
+				)
+			}
+			masks = append(masks, &http_context_extractor_config.MaskedUrlPath{
+				Url:     &schema.Url{Domain: host},
+				Pattern: pattern,
+			})
+		}
+	}
+
+	return masks, nil
 }
 
 // streamRequestBody returns a handler that clears the server's whole-request
@@ -562,6 +602,10 @@ func decodeUpstreamConfigurations(data []byte) (map[string]*UpstreamConfiguratio
 		return nil, altshiftErrors.NewWithTrace(fmt.Errorf("json unmarshal: %w", err))
 	}
 
+	if _, err := maskedUrlPaths(hostToUpstreamConfiguration); err != nil {
+		return nil, altshiftErrors.New(fmt.Errorf("masked url paths: %w", err))
+	}
+
 	return hostToUpstreamConfiguration, nil
 }
 
@@ -662,10 +706,15 @@ func newHttpServer(serverAddress string, handler http.Handler, tlsConfig *tls.Co
 
 // newLoggerMaker returns what main makes its loggers with: each writes JSON
 // entries to output through one entry_size_guard, so that what a client puts in
-// a request cannot make an entry of any size.
-func newLoggerMaker(output io.Writer, logLevel slog.Level) func(eventAttrs ...any) *altshiftErrorLogger.Logger {
+// a request cannot make an entry of any size, and masks in the URLs it logs
+// what masks declares not for the log.
+func newLoggerMaker(
+	output io.Writer,
+	logLevel slog.Level,
+	masks []*http_context_extractor_config.MaskedUrlPath,
+) func(eventAttrs ...any) *altshiftErrorLogger.Logger {
 	guardedOutput := altshiftEntrySizeGuard.New(output)
-	httpContextExtractor := &http_context_extractor.Extractor{}
+	httpContextExtractor := &http_context_extractor.Extractor{MaskedUrlPaths: masks}
 
 	return func(eventAttrs ...any) *altshiftErrorLogger.Logger {
 		return &altshiftErrorLogger.Logger{
@@ -702,7 +751,9 @@ func main() {
 		logLevel = slog.LevelDebug
 	}
 
-	makeLogger := newLoggerMaker(os.Stdout, logLevel)
+	// Without the vhosts' path masks until the configuration that declares them
+	// is read; nothing before that logs a request.
+	makeLogger := newLoggerMaker(os.Stdout, logLevel, nil)
 
 	logger := makeLogger(slog.String("dataset", "reverse_proxy"))
 	slog.SetDefault(logger.Logger)
@@ -776,6 +827,16 @@ func main() {
 	if len(hostToUpstreamConfiguration) == 0 {
 		logger.Warn("The host to upstream configuration is empty.")
 	}
+
+	// From here on, every logger masks what the vhosts declare. The closures
+	// above make theirs with makeLogger as it is when they are called.
+	masks, err := maskedUrlPaths(hostToUpstreamConfiguration)
+	if err != nil {
+		logFatal("An error occurred when compiling the masked url paths.", err)
+	}
+	makeLogger = newLoggerMaker(os.Stdout, logLevel, masks)
+	logger = makeLogger(slog.String("dataset", "reverse_proxy"))
+	slog.SetDefault(logger.Logger)
 
 	// Read the certificate material.
 

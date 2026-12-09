@@ -928,7 +928,7 @@ func TestNewLoggerMaker(t *testing.T) {
 			t.Parallel()
 
 			var output bytes.Buffer
-			makeLogger := newLoggerMaker(&output, slog.LevelDebug)
+			makeLogger := newLoggerMaker(&output, slog.LevelDebug, nil)
 			testCase.log(makeLogger(slog.String("dataset", "reverse_proxy")))
 
 			line := bytes.TrimSuffix(output.Bytes(), []byte("\n"))
